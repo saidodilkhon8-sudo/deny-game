@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Deny — Мини 2D Shooter (Browser-only)</title>
+  <style>
+    :root{font-family:Inter, system-ui, Arial;}
+    html,body{height:100%;margin:0;background:#0b1020;color:#eee;display:flex;align-items:center;justify-content:center}
+    .wrap{width:100%;max-width:900px;margin:18px;padding:12px;box-sizing:border-box}
+    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+    h1{font-size:18px;margin:0}
+    #gameCanvas{display:block;width:100%;height:60vh;background:#071127;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,.6)}
+    .hud{display:flex;gap:8px;margin-top:8px;align-items:center}
+    .btn{background:#18324a;border:none;padding:8px 12px;border-radius:8px;color:#dbe9ff;cursor:pointer}
+    .small{font-size:13px;padding:6px 8px}
+    .center{display:flex;gap:8px;justify-content:center;margin-top:10px}
+    footer{font-size:12px;opacity:.7;margin-top:6px}
+    @media (max-width:480px){#gameCanvas{height:52vh}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Deny — Мини 2D Shooter (браузер, без Node.js)</h1>
+      <div>Нажми <strong>Start</strong> чтобы начать</div>
+    </header>
+
+    <canvas id="gameCanvas" width="900" height="500"></canvas>
+
+    <div class="hud">
+      <div>Очки: <span id="score">0</span></div>
+      <div>Жизни: <span id="lives">3</span></div>
+      <div>Волна: <span id="wave">0</span></div>
+      <button id="startBtn" class="btn">Start</button>
+      <button id="pauseBtn" class="btn small">Pause</button>
+      <button id="restartBtn" class="btn small">Restart</button>
+    </div>
+
+    <div class="center">
+      <button id="leftBtn" class="btn small">◀</button>
+      <button id="shootBtn" class="btn">Shoot</button>
+      <button id="rightBtn" class="btn small">▶</button>
+    </div>
+
+    <footer>Клавиши: A / ← — влево, D / → — вправо, Space — стрелять. Поддержка тач-кнопок внизу.</footer>
+  </div>
+
+  <script>
+  // ====== Конфигурация ======
+  const config = {
+    playerSpeed: 5,
+    bulletSpeed: 8,
+    enemySpeedBase: 1.2,
+    spawnIntervalBase: 1200, // ms
+    canvasWidth: 900,
+    canvasHeight: 500
+  }
+
+  // ====== Сцена и контекст ======
+  const canvas = document.getElementById('gameCanvas')
+  const ctx = canvas.getContext('2d')
+
+  // масштаб для ретины и разных размеров
+  function resizeCanvas() {
+    const ratio = window.devicePixelRatio || 1
+    const w = canvas.clientWidth
+    const h = canvas.clientHeight
+    canvas.width = Math.floor(w * ratio)
+    canvas.height = Math.floor(h * ratio)
+    ctx.setTransform(ratio,0,0,ratio,0,0)
+  }
+  window.addEventListener('resize', resizeCanvas)
+  resizeCanvas()
+
+  // ====== Игрок, враги, пули ======
+  let gameState = 'stopped' // 'running','paused','gameover'
+  const scoreEl = document.getElementById('score')
+  const livesEl = document.getElementById('lives')
+  const waveEl = document.getElementById('wave')
+
+  const player = {
+    x: config.canvasWidth/2,
+    y: config.canvasHeight - 60,
+    w: 36,
+    h: 20,
+    vx: 0,
+    lives: 3,
+    color: '#7be2ff'
+  }
+
+  const bullets = []
+  const enemies = []
+
+  let score = 0
+  let wave = 0
+  let lastSpawn = 0
+  let lastFrame = performance.now()
+
+  // ====== Ввод ======
+  const keys = {}
+  window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; if(e.key===' '){e.preventDefault()} })
+  window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false })
+
+  // touch buttons
+  document.getElementById('leftBtn').addEventListener('pointerdown', ()=>keys.ArrowLeft = true)
+  document.getElementById('leftBtn').addEventListener('pointerup', ()=>keys.ArrowLeft = false)
+  document.getElementById('rightBtn').addEventListener('pointerdown', ()=>keys.ArrowRight = true)
+  document.getElementById('rightBtn').addEventListener('pointerup', ()=>keys.ArrowRight = false)
+  document.getElementById('shootBtn').addEventListener('pointerdown', ()=>shoot())
+
+  // UI buttons
+  document.getElementById('startBtn').addEventListener('click', startGame)
+  document.getElementById('pauseBtn').addEventListener('click', togglePause)
+  document.getElementById('restartBtn').addEventListener('click', restartGame)
+
+  // ====== Звуки (опционально) ======
+  // Для простоты — синтезируем короткие звуки через WebAudio API
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+  function playBeep(freq=440, dur=0.06){
+    if(!audioCtx) return
+    const o = audioCtx.createOscillator()
+    const g = audioCtx.createGain()
+    o.type='sine'
+    o.frequency.value = freq
+    o.connect(g); g.connect(audioCtx.destination)
+    g.gain.value = 0.0001
+    o.start()
+    g.gain.exponentialRampToValueAtTime(0.12,audioCtx.currentTime+0.001)
+    g.gain.exponentialRampToValueAtTime(0.0001,audioCtx.currentTime+dur)
+    o.stop(audioCtx.currentTime+dur+0.02)
+  }
+
+  // ====== Игровая логика ======
+  function spawnWave(){
+    wave++
+    waveEl.textContent = wave
+    const count = 4 + Math.floor(wave * 0.8)
+    for(let i=0;i<count;i++){
+      const size = 18 + Math.random()*18
+      enemies.push({
+        x: 40 + Math.random()*(config.canvasWidth-80),
+        y: -Math.random()*200 - 20 - i*30,
+        w: size,
+        h: size,
+        speed: config.enemySpeedBase + 0.2*wave + Math.random()*0.8,
+        hp: 1 + Math.floor(wave/3),
+        color: '#ff8a8a'
+      })
+    }
+  }
+
+  function shoot(){
+    if(gameState !== 'running') return
+    bullets.push({x: player.x, y: player.y-10, r:4, vy:-config.bulletSpeed})
+    playBeep(900,0.05)
+  }
+
+  function update(dt){
+    // движение игрока
+    let move = 0
+    if(keys.a || keys.arrowleft) move -= 1
+    if(keys.d || keys.arrowright) move += 1
+    player.vx = move * config.playerSpeed
+    player.x += player.vx
+    if(player.x < 18) player.x = 18
+    if(player.x > config.canvasWidth-18) player.x = config.canvasWidth-18
+
+    // авто-стрел при пробеле
+    if(keys[' '] || keys.space) {
+      // простая задержка между выстрелами
+      if(!player.lastShot || performance.now() - player.lastShot > 200){ shoot(); player.lastShot = performance.now() }
+    }
+
+    // update bullets
+    for(let i=bullets.length-1;i>=0;i--){
+      const b = bullets[i]; b.y += b.vy
+      if(b.y < -10) bullets.splice(i,1)
+    }
+
+    // update enemies
+    for(let i=enemies.length-1;i>=0;i--){
+      const e = enemies[i]
+      e.y += e.speed
+      // collision with player
+      if(rectIntersect(e, player)){
+        enemies.splice(i,1)
+        player.lives--
+        livesEl.textContent = player.lives
+        playBeep(180,0.15)
+        if(player.lives <= 0){ gameOver(); return }
+        continue
+      }
+      // collision with bullets
+      for(let j=bullets.length-1;j>=0;j--){
+        const b = bullets[j]
+        if(circleRectIntersect(b, e)){
+          bullets.splice(j,1)
+          e.hp--
+          if(e.hp <= 0){ enemies.splice(i,1); score += 10; scoreEl.textContent = score; playBeep(1100,0.06) }
+          break
+        }
+      }
+      // remove enemies that passed bottom
+      if(e.y > config.canvasHeight + 30){ enemies.splice(i,1); player.lives--; livesEl.textContent = player.lives; if(player.lives<=0){ gameOver(); return } }
+    }
+
+    // spawn new wave if none left
+    if(enemies.length === 0){
+      const now = performance.now()
+      if(!lastSpawn){ lastSpawn = now }
+      if(now - lastSpawn > Math.max(400, config.spawnIntervalBase - wave*80)){
+        spawnWave(); lastSpawn = now
+      }
+    }
+  }
+
+  function rectIntersect(a,b){
+    return !(a.x + a.w/2 < b.x - b.w/2 || a.x - a.w/2 > b.x + b.w/2 || a.y + a.h/2 < b.y - b.h/2 || a.y - a.h/2 > b.y + b.h/2)
+  }
+  function circleRectIntersect(c, r){
+    const rx = r.x, ry = r.y, rw = r.w, rh = r.h
+    const cx = c.x, cy = c.y
+    const testX = Math.max(rx - rw/2, Math.min(cx, rx + rw/2))
+    const testY = Math.max(ry - rh/2, Math.min(cy, ry + rh/2))
+    const dx = cx - testX
+    const dy = cy - testY
+    return (dx*dx + dy*dy) <= (c.r*c.r)
+  }
+
+  function draw(){
+    // clear
+    ctx.clearRect(0,0,config.canvasWidth,config.canvasHeight)
+    // background grid
+    ctx.fillStyle = '#05111a'
+    ctx.fillRect(0,0,config.canvasWidth,config.canvasHeight)
+    ctx.save()
+    for(let x=0;x<config.canvasWidth;x+=40){ ctx.fillStyle = (x%120===0)?'rgba(255,255,255,0.02)':'rgba(255,255,255,0.008)'; ctx.fillRect(x,0,1,config.canvasHeight) }
+    for(let y=0;y<config.canvasHeight;y+=40){ ctx.fillStyle='rgba(255,255,255,0.006)'; ctx.fillRect(0,y,config.canvasWidth,1) }
+    ctx.restore()
+
+    // player
+    ctx.save()
+    ctx.translate(player.x, player.y)
+    ctx.fillStyle = player.color
+    ctx.beginPath()
+    ctx.moveTo(-player.w/2, player.h/2)
+    ctx.lineTo(0, -player.h/2)
+    ctx.lineTo(player.w/2, player.h/2)
+    ctx.closePath()
+    ctx.fill()
+    ctx.restore()
+
+    // bullets
+    ctx.fillStyle = '#ffd27a'
+    for(const b of bullets){ ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill() }
+
+    // enemies
+    for(const e of enemies){
+      ctx.save()
+      ctx.translate(e.x,e.y)
+      // simple pulsating enemy
+      const p = Math.sin((performance.now()+e.x)/200)*2
+      ctx.fillStyle = e.color
+      ctx.beginPath(); ctx.ellipse(0,0,e.w/2 + p, e.h/2 + p, 0,0,Math.PI*2); ctx.fill()
+      ctx.restore()
+    }
+
+    // score overlay
+    ctx.fillStyle='rgba(0,0,0,0.16)'
+    ctx.fillRect(config.canvasWidth-180,8,170,36)
+    ctx.fillStyle='#dff'
+    ctx.font='14px Arial'
+    ctx.fillText('Score: '+score, config.canvasWidth-170,30)
+  }
+
+  function loop(now){
+    const dt = now - lastFrame
+    lastFrame = now
+    if(gameState === 'running') update(dt)
+    draw()
+    requestAnimationFrame(loop)
+  }
+  requestAnimationFrame(loop)
+
+  // ====== Управление состояниями ======
+  function startGame(){
+    if(gameState === 'stopped' || gameState === 'gameover'){
+      // reset
+      bullets.length = 0; enemies.length = 0
+      score = 0; wave = 0; player.lives = 3
+      scoreEl.textContent = score; livesEl.textContent = player.lives; waveEl.textContent = wave
+      player.x = config.canvasWidth/2
+      gameState = 'running'
+      lastSpawn = 0
+      playBeep(600,0.08)
+    } else if(gameState === 'paused'){
+      gameState = 'running'
+    }
+  }
+  function togglePause(){ if(gameState==='running'){ gameState='paused' } else if(gameState==='paused'){ gameState='running' } }
+  function restartGame(){ gameState='stopped'; startGame() }
+
+  function gameOver(){
+    gameState = 'gameover'
+    playBeep(120,0.4)
+    // простая надпись
+    ctx.save()
+    ctx.fillStyle='rgba(0,0,0,0.6)'
+    ctx.fillRect(0,0,config.canvasWidth,config.canvasHeight)
+    ctx.fillStyle='#fff'
+    ctx.font='36px Arial'
+    ctx.textAlign='center'
+    ctx.fillText('Game Over', config.canvasWidth/2, config.canvasHeight/2 - 10)
+    ctx.font='18px Arial'
+    ctx.fillText('Нажми Restart или Start, чтобы сыграть снова', config.canvasWidth/2, config.canvasHeight/2 + 20)
+    ctx.restore()
+  }
+
+  // адаптируем размеры внутренней логики под canvas CSS размер
+  function syncLogicalSize(){
+    // берем текущие размеры canvas в CSS пикселях
+    const rect = canvas.getBoundingClientRect()
+    config.canvasWidth = Math.max(300, Math.floor(rect.width))
+    config.canvasHeight = Math.max(240, Math.floor(rect.height))
+  }
+  // sync on start and resize
+  syncLogicalSize()
+  window.addEventListener('resize', ()=>{ syncLogicalSize() })
+
+  // запуск аудио контекста по взаимодействию (пока браузеры блокируют автозвук)
+  ['pointerdown','keydown','click'].forEach(e => window.addEventListener(e, ()=>{ if(audioCtx.state === 'suspended') audioCtx.resume() }, {once:true}))
+
+  // автозапуск: покажем подсказку
+  ctx.clearRect(0,0,config.canvasWidth,config.canvasHeight)
+  ctx.fillStyle='#071127'
+  ctx.fillRect(0,0,config.canvasWidth,config.canvasHeight)
+  ctx.fillStyle='#9fd'
+  ctx.font='20px Arial'
+  ctx.textAlign='center'
+  ctx.fillText('Нажми Start чтобы начать игру', config.canvasWidth/2, config.canvasHeight/2)
+  </script>
+</body>
+</html>
